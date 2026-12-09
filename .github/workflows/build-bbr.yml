@@ -1,7 +1,7 @@
 name: Build tcp_bbr.ko (Moto G54 - GKI 5.10.240)
 
 # Rode manualmente em Actions > Build tcp_bbr.ko > Run workflow.
-# O repositório precisa ser PÚBLICO (runner de 16 GB de RAM, necessário para o LTO full).
+# O repositório precisa ser PÚBLICO (runner de 16 GB de RAM).
 
 on:
   workflow_dispatch:
@@ -16,6 +16,17 @@ jobs:
           sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
           sudo docker image prune --all --force || true
           df -h /
+
+      - name: Criar swap
+        run: |
+          sudo swapoff -a || true
+          sudo rm -f /mnt/swapfile
+          if sudo fallocate -l 10G /mnt/swapfile; then
+            sudo chmod 600 /mnt/swapfile
+            sudo mkswap /mnt/swapfile
+            sudo swapon /mnt/swapfile
+          fi
+          free -h
 
       - name: Dependencias
         run: |
@@ -45,14 +56,21 @@ jobs:
           F=common/arch/arm64/configs/gki_defconfig
           sed -i '/CONFIG_TCP_CONG_ADVANCED/d;/CONFIG_TCP_CONG_BBR/d' "$F"
           printf '%s\n' 'CONFIG_TCP_CONG_ADVANCED=y' 'CONFIG_TCP_CONG_BBR=m' >> "$F"
-          printf '%s\n' '. ${ROOT_DIR}/${KERNEL_DIR}/build.config.gki.aarch64' 'POST_DEFCONFIG_CMDS=""' > common/build.config.bbr
+          printf '%s\n' '. ${ROOT_DIR}/${KERNEL_DIR}/build.config.gki.aarch64' 'POST_DEFCONFIG_CMDS=""' 'LTO=thin' > common/build.config.bbr
 
       - name: Compilar
         run: |
           cd "$HOME/kernel"
-          export LTO=full
           export DIST_DIR=out/dist
-          BUILD_CONFIG=common/build.config.bbr build/build.sh 2>&1 | tee build.log | tail -n 200
+          ( while true; do sleep 120; echo "[mem] $(date +%T) $(free -m | awk 'NR==2{printf "RAM %s/%s MB ",$3,$2} NR==3{printf "swap %s/%s MB",$3,$2}')"; done ) &
+          MON=$!
+          set +e
+          BUILD_CONFIG=common/build.config.bbr build/build.sh > build.log 2>&1
+          RC=$?
+          kill $MON 2>/dev/null
+          pkill sleep || true
+          tail -n 150 build.log
+          exit $RC
 
       - name: Coletar tcp_bbr.ko
         run: |
@@ -63,9 +81,16 @@ jobs:
           mkdir -p "$GITHUB_WORKSPACE/saida"
           cp "$KO" "$GITHUB_WORKSPACE/saida/tcp_bbr.ko"
           modinfo "$GITHUB_WORKSPACE/saida/tcp_bbr.ko" | tee "$GITHUB_WORKSPACE/saida/modinfo.txt"
-          cp build.log "$GITHUB_WORKSPACE/saida/build.log"
+
+      - name: Salvar log
+        if: always()
+        run: |
+          mkdir -p "$GITHUB_WORKSPACE/saida"
+          cp "$HOME/kernel/build.log" "$GITHUB_WORKSPACE/saida/build.log" || true
 
       - uses: actions/upload-artifact@v4
+        if: always()
         with:
           name: tcp_bbr
           path: saida/
+          if-no-files-found: warn
